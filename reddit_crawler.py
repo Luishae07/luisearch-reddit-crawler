@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
-"""Render-hosted Reddit crawler.
+"""Render-hosted Lemmy crawler.
 
-Reddit's HTML pages return a "please wait for verification" wall (confirmed:
-the only 2 reddit.com rows in search-index.db are that interstitial, not
-real content) and even the plain JSON API (old.reddit.com/.../top.json)
-403s / redirects to a login wall from this box's home IP. Reddit's JSON
-endpoints need no JS rendering at all though -- they ARE the real content,
-structured -- so this just needs to run from an IP Reddit hasn't walled.
-Hence Render instead of the local box.
+Started life targeting Reddit -- Reddit's HTML walls bots ("please wait for
+verification"), and even its plain JSON API (old.reddit.com/.../top.json)
+403s / login-redirects everyone including datacenter IPs, confirmed both
+from this box's home IP and from Render's. Root cause turned out to be
+client/TLS fingerprinting, not IP reputation: the exact same request via curl
+got a redirect while Python's urllib got a flat 404, on both boxes. Getting
+proper access needs either Reddit's OAuth API (blocked right now by a broken
+"Responsible Builder Policy" step in their own app-creation flow -- a known,
+open upstream issue, not fixable on our end) or paid JS-rendering credits.
 
-Pulls top posts (and their top comments) from a curated subreddit list via
-old.reddit.com's public JSON API, then pushes them to /api/crawl-ingest --
-same as railway/apify_crawler's pattern, since this box's search-index.db
-only exists locally.
+Lemmy -- the open, federated Reddit-alternative -- has no bot wall at all
+(federated instances want to be crawled/discovered) and a clean public JSON
+API needing no auth, no JS rendering, no credits. Structurally the same
+shape as Reddit (communities ~ subreddits, posts, comments, votes), so this
+is a straight swap of target, not a new architecture.
+
+Pulls active posts (and top comments) from a few large Lemmy instances, then
+pushes them to /api/crawl-ingest -- same as railway/apify_crawler's pattern,
+since this box's search-index.db only exists locally.
 
 Env vars:
   INGEST_URL   -- e.g. https://<tunnel>/api/crawl-ingest
@@ -24,28 +31,32 @@ INGEST_URL = os.environ['INGEST_URL']
 INGEST_TOKEN = os.environ['INGEST_TOKEN']
 STATUS_REPORT_URL = INGEST_URL.rsplit('/', 1)[0] + '/crawl-status-report'
 
-UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-      '(KHTML, like Gecko) Chrome/124.0 Safari/537.36')
+UA = 'LuisearchLemmyCrawler/1.0 (+https://luisearch.pages.dev)'
 
-SUBREDDITS = [
-    'technology', 'science', 'programming', 'worldnews', 'todayilearned',
-    'askscience', 'explainlikeimfive', 'space', 'gaming', 'movies',
-    'books', 'history', 'philosophy', 'DIY', 'gadgets', 'linux',
-    'MachineLearning', 'personalfinance', 'cooking', 'fitness', 'travel',
-    'AskReddit', 'dataisbeautiful', 'artificial', 'homeimprovement',
-    'buildapc', 'cars', 'photography', 'music', 'boardgames',
+# A handful of the largest general-purpose Lemmy instances -- each one's
+# "Local" post list already spans hundreds of communities on that instance,
+# so this doesn't need a per-community seed list the way Reddit would have.
+INSTANCES = [
+    'lemmy.world',
+    'lemmy.ml',
+    'sh.itjust.works',
+    'lemmy.ca',
+    'sopuli.xyz',
+    'programming.dev',
+    'infosec.pub',
+    'discuss.tchncs.de',
 ]
 
-POSTS_PER_SUB = 25
+POSTS_PER_INSTANCE = 40
 PASS_INTERVAL_SECONDS = 3 * 60 * 60
 
 
-def report_status(state, subs_done, subs_total, new_pages):
+def report_status(state, done, total, new_pages):
     req = urllib.request.Request(
         STATUS_REPORT_URL,
         data=json.dumps({
-            'state': state, 'sites_done': subs_done, 'sites_total': subs_total,
-            'new_pages': new_pages, 'budget_left': 'n/a (reddit json api, no budget)',
+            'state': state, 'sites_done': done, 'sites_total': total,
+            'new_pages': new_pages, 'budget_left': 'n/a (lemmy public api, no budget)',
         }).encode(),
         method='POST',
         headers={'Authorization': f'Bearer {INGEST_TOKEN}', 'Content-Type': 'application/json'},
@@ -62,43 +73,43 @@ def fetch_json(url, timeout=15):
         return json.loads(r.read())
 
 
-def crawl_subreddit(sub, limit=POSTS_PER_SUB):
-    """Top posts for one subreddit, each turned into an indexable page --
-    selftext (or link target) plus the top few comments, so the page has
+def crawl_instance(instance, limit=POSTS_PER_INSTANCE):
+    """Active posts from one Lemmy instance, each turned into an indexable
+    page -- body text (or link target) plus top comments, so the page has
     real discussion content, not just a title."""
-    url = f'https://old.reddit.com/r/{sub}/top.json?limit={limit}&t=day&raw_json=1'
+    url = f'https://{instance}/api/v3/post/list?type_=Local&sort=Active&limit={limit}'
     data = fetch_json(url)
     pages = []
-    for child in data.get('data', {}).get('children', []):
-        p = child.get('data', {})
-        permalink = p.get('permalink')
-        title = (p.get('title') or '').strip()
-        if not permalink or not title:
+    for item in data.get('posts', []):
+        post = item.get('post', {})
+        community = item.get('community', {})
+        counts = item.get('counts', {})
+        title = (post.get('name') or '').strip()
+        post_id = post.get('id')
+        if not title or not post_id:
             continue
-        page_url = 'https://www.reddit.com' + permalink
-        selftext = (p.get('selftext') or '').strip()
-        score = p.get('score', 0)
-        num_comments = p.get('num_comments', 0)
+        page_url = f'https://{instance}/post/{post_id}'
+        body = (post.get('body') or '').strip()
 
         comments_text = ''
         try:
-            c_url = f'https://old.reddit.com{permalink}.json?limit=8&raw_json=1'
+            c_url = f'https://{instance}/api/v3/comment/list?post_id={post_id}&sort=Top&limit=10'
             c_data = fetch_json(c_url, timeout=15)
-            if isinstance(c_data, list) and len(c_data) > 1:
-                comments = c_data[1].get('data', {}).get('children', [])
-                bodies = []
-                for c in comments:
-                    body = (c.get('data', {}).get('body') or '').strip()
-                    if body and body not in ('[deleted]', '[removed]'):
-                        bodies.append(body)
-                comments_text = ' '.join(bodies)[:3000]
+            bodies = [
+                (c.get('comment', {}).get('content') or '').strip()
+                for c in c_data.get('comments', [])
+            ]
+            comments_text = ' '.join(b for b in bodies if b)[:3000]
         except Exception:
             pass
 
-        content = f'{selftext} {comments_text}'.strip()[:5000]
+        content = f'{body} {comments_text}'.strip()[:5000]
         if not content:
             content = title  # link-only posts still get indexed on title+comments
-        description = f'r/{sub} • {score} points • {num_comments} comments'
+        score = counts.get('score', 0)
+        num_comments = counts.get('comments', 0)
+        community_name = community.get('name', '')
+        description = f'!{community_name}@{instance} • {score} points • {num_comments} comments'
         pages.append({
             'url': page_url, 'title': title, 'content': content,
             'description': description, 'links': [],
@@ -122,29 +133,29 @@ def ingest(pages):
 
 def run():
     total_new = 0
-    subs_done = 0
-    report_status('starting', 0, len(SUBREDDITS), 0)
-    for sub in SUBREDDITS:
-        print(f'Crawling r/{sub}...', flush=True)
-        report_status(f'crawling:r/{sub}', subs_done, len(SUBREDDITS), total_new)
+    done = 0
+    report_status('starting', 0, len(INSTANCES), 0)
+    for instance in INSTANCES:
+        print(f'Crawling {instance}...', flush=True)
+        report_status(f'crawling:{instance}', done, len(INSTANCES), total_new)
         try:
-            pages = crawl_subreddit(sub)
+            pages = crawl_instance(instance)
         except urllib.error.HTTPError as e:
-            print(f'  r/{sub} failed: HTTP {e.code}', flush=True)
-            subs_done += 1
+            print(f'  {instance} failed: HTTP {e.code}', flush=True)
+            done += 1
             continue
         except Exception as e:
-            print(f'  r/{sub} failed: {e}', flush=True)
-            subs_done += 1
+            print(f'  {instance} failed: {e}', flush=True)
+            done += 1
             continue
         new_here = ingest(pages)
-        print(f'  +{new_here} new pages from r/{sub} ({len(pages)} fetched)', flush=True)
+        print(f'  +{new_here} new pages from {instance} ({len(pages)} fetched)', flush=True)
         total_new += new_here
-        subs_done += 1
-        report_status(f'crawling:r/{sub}', subs_done, len(SUBREDDITS), total_new)
-        time.sleep(2)  # be polite to Reddit's API between subs
-    print(f'\nDone. {total_new} new pages indexed from Reddit.', flush=True)
-    report_status('done', subs_done, len(SUBREDDITS), total_new)
+        done += 1
+        report_status(f'crawling:{instance}', done, len(INSTANCES), total_new)
+        time.sleep(2)  # be polite between instances
+    print(f'\nDone. {total_new} new pages indexed from Lemmy.', flush=True)
+    report_status('done', done, len(INSTANCES), total_new)
 
 
 def crawl_loop():
@@ -176,6 +187,6 @@ if __name__ == '__main__':
             self.send_response(200)
             self.send_header('Content-Type', 'text/plain')
             self.end_headers()
-            self.wfile.write(b'luisearch-reddit-crawler: running\n')
+            self.wfile.write(b'luisearch-lemmy-crawler: running\n')
 
     http.server.HTTPServer(('0.0.0.0', port), HealthHandler).serve_forever()
